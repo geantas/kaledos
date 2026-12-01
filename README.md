@@ -30,79 +30,135 @@ Setting `ADMIN_PASSWORD` later changes the admin password at the next start.
 
 Environment variables: `ADMIN_PASSWORD`, `DB_PATH` (default `./data/app.db`), `PORT`, `HOST`.
 
-## Deploy on DigitalOcean
+## Deploy (current setup)
 
-**What to get:** a basic Ubuntu 24.04 Droplet with 1 GB RAM is plenty (the app idles at ~100 MB). See [Droplet pricing](https://www.digitalocean.com/pricing/droplets). If your gintas.dk Droplet already has room, just reuse it and add one more site.
+Live at **https://kaledos.gintas.dk**. It runs on the existing Ubuntu server under **pm2**, behind **nginx**, with a **certbot** (Let's Encrypt) certificate.
 
-You need HTTPS, because phones only allow "install" for secure sites. Caddy does this automatically.
+| What | Where |
+|---|---|
+| App folder on the server | `~/gifts2026` |
+| Built app (replaced on every upload) | `~/gifts2026/.output/` |
+| Database (never touched by uploads) | `~/gifts2026/data/app.db` |
+| pm2 config (admin password lives here, not in git) | `~/gifts2026/ecosystem.config.cjs` |
+| Port | `127.0.0.1:3001` (3000 is taken by `api.gintas.dk`) |
+| nginx site | `/etc/nginx/sites-available/kaledos` |
 
-**1. DNS** — add an `A` record, e.g. `gifts.gintas.dk` → the Droplet IP.
+### Update the app
 
-**2. Build on your own computer** (so the small Droplet doesn't have to):
-
-```bash
-npm install
-npm run build          # creates .output/, a self-contained server
-```
-
-**3. Prepare the server** (once):
-
-```bash
-# as root on the Droplet
-curl -fsSL https://deb.nodesource.com/setup_22.x | bash -
-apt install -y nodejs caddy
-mkdir -p /opt/gifts/data && chown www-data /opt/gifts/data
-```
-
-**4. Upload** (every time you change something):
+On your Mac (needs Node 22.13+; the nvm default 20.x fails with an `oxc-parser` error, so run `nvm use 26` first):
 
 ```bash
-rsync -az --delete .output/ root@YOUR_DROPLET_IP:/opt/gifts/.output/
-ssh root@YOUR_DROPLET_IP systemctl restart gifts
+npm run build
+rsync -az --delete .output/ you@your-server:~/gifts2026/.output/
+ssh you@your-server pm2 restart gifts2026
 ```
 
-The database is in `/opt/gifts/data`, outside `.output`, so uploads never touch it.
+You only copy `.output/`. It is a self-contained server with its own `node_modules`, so you never run `npm install` on the server.
 
-**5. Run it as a service** — `/etc/systemd/system/gifts.service`:
+### First-time setup (already done, here for reference)
 
-```ini
-[Unit]
-Description=Christmas gifts
-After=network.target
-
-[Service]
-WorkingDirectory=/opt/gifts
-Environment=NODE_ENV=production
-Environment=HOST=127.0.0.1
-Environment=PORT=3000
-Environment=ADMIN_PASSWORD=change-me
-ExecStart=/usr/bin/node .output/server/index.mjs
-User=www-data
-Restart=always
-
-[Install]
-WantedBy=multi-user.target
-```
+**1. Folders on the server**
 
 ```bash
-systemctl daemon-reload && systemctl enable --now gifts
+mkdir -p ~/gifts2026/data
 ```
 
-**6. HTTPS** — `/etc/caddy/Caddyfile`:
+**2. pm2 config:** `~/gifts2026/ecosystem.config.cjs`
 
-```
-gifts.gintas.dk {
-    reverse_proxy 127.0.0.1:3000
+```js
+module.exports = {
+  apps: [{
+    name: 'gifts2026',
+    script: '.output/server/index.mjs',
+    cwd: __dirname,
+    env: {
+      NODE_ENV: 'production',
+      HOST: '127.0.0.1',
+      PORT: 3001,
+      ADMIN_PASSWORD: 'change-me',
+      DB_PATH: __dirname + '/data/app.db',
+    },
+  }],
 }
 ```
 
 ```bash
-systemctl reload caddy
+cd ~/gifts2026
+pm2 start ecosystem.config.cjs
+pm2 save              # remember the app list
+pm2 startup           # once per server: run the sudo command it prints
 ```
 
-If the Droplet already runs nginx or Apache on ports 80/443, skip Caddy and add a normal reverse-proxy site to `127.0.0.1:3000` (with certbot for HTTPS).
+After you edit the config, run `pm2 restart ecosystem.config.cjs --update-env`. A plain restart keeps the old settings.
 
-**Backup:** `scp root@YOUR_DROPLET_IP:/opt/gifts/data/app.db .`
+**3. nginx:** `/etc/nginx/sites-available/kaledos` (it took over the subdomain from last year's static app; the old config is backed up in `~/kaledos.nginx.backup`)
+
+```nginx
+server {
+    if ($host = kaledos.gintas.dk) {
+        return 301 https://$host$request_uri;
+    } # managed by Certbot
+
+    listen 80;
+    server_name kaledos.gintas.dk;
+    return 301 https://$host$request_uri;
+}
+
+server {
+    listen 443 ssl http2;
+    server_name kaledos.gintas.dk;
+
+    location / {
+        proxy_pass http://127.0.0.1:3001;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
+    ssl_certificate /etc/letsencrypt/live/kaledos.gintas.dk/fullchain.pem; # managed by Certbot
+    ssl_certificate_key /etc/letsencrypt/live/kaledos.gintas.dk/privkey.pem; # managed by Certbot
+}
+```
+
+```bash
+sudo nginx -t                  # always test before reloading
+sudo systemctl reload nginx
+```
+
+**4. HTTPS:** the `kaledos.gintas.dk` certificate already existed and certbot renews it automatically. To check:
+
+```bash
+sudo certbot certificates             # expiry dates
+sudo certbot renew --dry-run          # test renewal
+systemctl list-timers | grep certbot  # the automatic renewal timer
+```
+
+For a brand-new subdomain, add a DNS `A` record, an nginx site like the one above, and run `sudo certbot --nginx -d new.gintas.dk`.
+
+### Troubleshooting
+
+```bash
+pm2 list                               # is gifts2026 online?
+pm2 logs gifts2026 --lines 30 --nostream
+sudo ss -tlnp | grep node              # which ports are in use
+curl -s localhost:3001 | head -c 200   # does the app answer on the server?
+```
+
+### Backup and reset
+
+**Backup:** `scp you@your-server:~/gifts2026/data/app.db .`
+
+**Start a new year (delete all people and wishes, keep the admin):**
+
+```bash
+sqlite3 ~/gifts2026/data/app.db "delete from users where is_admin = 0;"
+# without sqlite3 installed:
+node -e "new (require('node:sqlite').DatabaseSync)(process.env.HOME + '/gifts2026/data/app.db').exec('delete from users where is_admin = 0')"
+```
+
+The admin page's **Reset** button only clears the draw and keeps people and wishes.
 
 ## Installing on phones
 
@@ -120,6 +176,7 @@ server/api/             login, me, wishes, draw, admin/*
 pages/index.vue         login, wishes, draw
 pages/admin.vue         organiser page
 components/InstallHint.vue   Android install button / iPhone instructions
+components/Snowfall.vue      decorative falling snow
 composables/useT.ts     all texts in lt / ru / en + language switching
 plugins/lang.client.ts  picks the starting language
 public/                 manifest, service worker, icons
